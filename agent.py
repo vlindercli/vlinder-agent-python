@@ -1,77 +1,108 @@
-"""Hello Agent — a starter Vlinder agent in Python.
+"""
+Hello Agent — a starter Vlinder agent in Python.
 
-Demonstrates the state machine pattern: KV storage (to remember names)
-and inference (for fun facts). Each service call is a separate step —
-the platform executes it and calls the agent back with the result.
+Greets users, remembers names across sessions via KV storage,
+and fetches fun facts via LLM inference.
 """
 
-from vlinder import Agent
+import requests
+from flask import Flask, request
 
-agent = Agent()
+app = Flask(__name__)
 
-
-@agent.on_invoke
-def handle_invoke(ctx):
-    text = ctx.input.strip().lower()
-
-    if text.startswith("my name is "):
-        name = ctx.input.strip()[len("my name is "):]
-        ctx.state["cmd"] = "save_name"
-        ctx.state["name"] = name
-        ctx.kv_put("/user/name", name)
-
-    elif text in ("who am i", "who am i?", "what is my name", "what is my name?"):
-        ctx.state["cmd"] = "recall_name"
-        ctx.kv_get("/user/name")
-
-    elif text in ("surprise me", "surprise me!"):
-        ctx.state["cmd"] = "fun_fact"
-        ctx.infer("phi3", "Tell me a short, surprising fun fact in one sentence.")
-
-    else:
-        ctx.state["cmd"] = "greet"
-        ctx.kv_get("/user/name")
+INFER_MODEL = "phi3"
+NAME_PATH = "/user/name"
 
 
-@agent.on_kv_put
-def handle_kv_put(ctx):
-    if ctx.state["cmd"] == "save_name":
-        ctx.complete(f"Nice to meet you, {ctx.state['name']}! I'll remember that.")
+class VlinderClient:
+    """Client for Vlinder platform services via sidecar DNS hostnames."""
+
+    def kv_get(self, path):
+        response = requests.post(
+            "http://sqlite-kv.vlinder.local:3544/get",
+            json={"path": path}, timeout=60)
+        response.raise_for_status()
+        return response.content
+
+    def kv_put(self, path, content):
+        requests.post(
+            "http://sqlite-kv.vlinder.local:3544/put",
+            json={"path": path, "content": content}, timeout=60)
+
+    def infer(self, model, prompt, max_tokens=256):
+        response = requests.post(
+            "http://ollama.vlinder.local:3544/v1/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]["content"]
 
 
-@agent.on_kv_get
-def handle_kv_get(ctx):
-    cmd = ctx.state["cmd"]
-    name = ctx.data.decode() if ctx.data else ""
+client = VlinderClient()
 
-    if cmd == "recall_name":
+
+def get_name():
+    """Read the stored user name, or empty string if not set."""
+    try:
+        data = client.kv_get(NAME_PATH)
+        if data and len(data) > 0:
+            return data.decode().strip().strip('"')
+    except Exception:
+        pass
+    return ""
+
+
+@app.route("/health", methods=["GET"])
+def health_check():
+    return "ok", 200
+
+
+@app.route("/invoke", methods=["POST"])
+def invoke():
+    try:
+        raw_input = request.data.decode("utf-8").strip()
+        lower = raw_input.lower()
+
+        if not raw_input:
+            return "Hello! Tell me your name with: my name is <name>", 200
+
+        # Save name
+        if lower.startswith("my name is "):
+            name = raw_input[len("my name is "):].strip()
+            client.kv_put(NAME_PATH, name)
+            return f"Nice to meet you, {name}! I'll remember that.", 200
+
+        # Recall name
+        if lower in ("who am i", "who am i?", "what is my name", "what is my name?"):
+            name = get_name()
+            if name:
+                return f"You're {name}!", 200
+            return "I don't know your name yet. Tell me with: my name is <name>", 200
+
+        # Fun fact
+        if lower in ("surprise me", "surprise me!", "fun fact"):
+            try:
+                fact = client.infer(INFER_MODEL,
+                    "Tell me a short, surprising fun fact in one sentence.")
+                return fact, 200
+            except Exception as e:
+                return f"I tried to think of something fun but hit an error: {e}", 200
+
+        # Default greeting
+        name = get_name()
         if name:
-            ctx.complete(f"You're {name}!")
-        else:
-            ctx.complete("I don't know your name yet. Tell me with: my name is <name>")
+            return f"Hello, {name}! Say 'surprise me' for a fun fact, or tell me something.", 200
+        return "Hello! Tell me your name with: my name is <name>", 200
 
-    elif cmd == "greet":
-        if name:
-            ctx.complete(f"Hello, {name}! Say 'surprise me' for a fun fact, or tell me something.")
-        else:
-            ctx.complete("Hello! Tell me your name with: my name is <name>")
-
-
-@agent.on_infer
-def handle_infer(ctx):
-    ctx.complete(ctx.text)
-
-
-@agent.on_error
-def handle_error(ctx):
-    cmd = ctx.state.get("cmd", "")
-    if cmd == "fun_fact":
-        ctx.complete(f"I tried to think of something fun but hit an error: {ctx.message}")
-    elif cmd in ("recall_name", "greet"):
-        ctx.complete("Hello! Tell me your name with: my name is <name>")
-    else:
-        ctx.complete(f"Error: {ctx.message}")
+    except Exception as e:
+        app.logger.error(f"Unhandled exception in /invoke: {e}")
+        return f"Error: {e}", 500
 
 
 if __name__ == "__main__":
-    agent.run()
+    app.run(host="0.0.0.0", port=8080)
